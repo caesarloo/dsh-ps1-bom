@@ -1,0 +1,11 @@
+# dsh-ps1-bom bundle layer — applied when a profile lists this bundle.
+# `name` is resolved through the profile's node_modules (or $DSH_HOME/profiles/node_modules),
+# NOT a relative path.
+- insert:
+    - id: ps1-bom
+      name: '@caesarloo/dsh-ps1-bom'
+      # config:
+      #   enabled: true              # 总开关
+      #   extensions: ['.ps1', '.psm1']
+      #   tools: [write, edit]
+      #   exclude: ['(^|[\\\\/])node_modules([\\\\/]|$)', '(^|[\\\\/])\\.git([\\\\/]|$)']

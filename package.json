@@ -1,0 +1,59 @@
+{
+  "name": "@caesarloo/dsh-ps1-bom",
+  "version": "0.1.0",
+  "description": "Add a UTF-8 BOM to .ps1/.psm1 files right after DSH write/edit persists them: a host-layer tools/post-execute plugin that stops Windows PowerShell 5.1 from decoding BOM-less UTF-8 scripts with the system code page (mojibake, and occasionally a real parse error), while keeping a strictly conservative contract (already-BOM, non-UTF-8, excluded dirs, and read/write failures are left untouched).",
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "dsh-plugin",
+    "powershell",
+    "bom",
+    "utf-8",
+    "encoding"
+  ],
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/caesarloo/dsh-ps1-bom.git"
+  },
+  "homepage": "https://github.com/caesarloo/dsh-ps1-bom#readme",
+  "bugs": {
+    "url": "https://github.com/caesarloo/dsh-ps1-bom/issues"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "main": "./dist/index.js",
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "cordis.patch.yml",
+    "CHANGELOG.md"
+  ],
+  "dsh": {
+    "manifestVersion": 1,
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "pretest": "npm run build",
+    "test": "node test/contract.test.mjs",
+    "prepublishOnly": "npm run typecheck && npm test"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/cordis": "^4.0.1"
+  },
+  "devDependencies": {
+    "@deepseek-ai/cordis": "~4.0.4",
+    "@deepseek-ai/dsh-tools": "^0.2.1-rc.5",
+    "@deepseek-ai/schemastery": "^3.18.5",
+    "@types/node": "^22.10.0",
+    "typescript": "^5.6.0"
+  }
+}
