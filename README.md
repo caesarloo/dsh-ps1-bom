@@ -11,8 +11,9 @@ UTF-8 时会按系统代码页（中文 Windows = GBK）解码，后果分两种
   语法被打断，脚本跑不起来。
 
 另一个坑不在编码上：脚本里写了 `$ErrorActionPreference = 'Stop'` 时，`& 命令 ... 2>&1`
-会把 native 的 stderr 变成 `ErrorRecord`，PowerShell 5.1 随即把它当**终止错误**抛出，脚本
-断在这一行（2026-11-28 实测：`& git ... 2>&1` 直接 exit 1，后续语句一行都不执行）。
+（或 `2>$null`、`2>file` 等任何 `2>` 重定向）会把 native 的 stderr 变成 `ErrorRecord`，
+PowerShell 5.1 随即把它当**终止错误**抛出，脚本断在这一行（2026-11-28 实测：`& git ... 2>&1`
+与 `& git ... 2>$null` 都直接 exit 1，后续语句一行都不执行）。
 
 本插件监听 `tools/post-execute`，在 `write` / `edit` 成功落盘 `.ps1` / `.psm1` 之后做两件事：
 
@@ -50,7 +51,7 @@ tools/post-execute ──► 判定：工具名 / 扩展名 / 排除规则
    ② 降级 native 调用（guardNativeErrors）
         │
         ├─ 没有 $ErrorActionPreference='Stop' ──► 不动
-        ├─ 该行不带 2>&1 / 不是 `&` 调用 ───────► 不动
+        ├─ 该行不带 `2>` 重定向 / 不是 `&` 调用 ───► 不动
         ├─ 注释行、行内带 #、已包过、续行、
         │  花括号不配平、`&` 前有引号 ─────────► 不动（宁可漏，不可错）
         │

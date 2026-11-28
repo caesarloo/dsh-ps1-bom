@@ -54,7 +54,7 @@ export const Config = z.object({
     .boolean()
     .default(true)
     .description(
-      '在 $ErrorActionPreference=\'Stop\' 的脚本里，把裸 `& 命令 ... 2>&1` 调用就地包上 try/finally 局部降级；false 时完全不改内容。',
+      '在 $ErrorActionPreference=\'Stop\' 的脚本里，把裸 `& 命令 ... 2>` 重定向调用就地包上 try/finally 局部降级；false 时完全不改内容。',
     ),
 })
 
@@ -147,14 +147,15 @@ const AMP_BEFORE_RE = /(?:^|[(){};=|])\s*$/
 
 /**
  * 一行是否需要降级。判据全是"必须同时成立"，宁可漏改也不误改：
- * 注释行、行内带 `#`、无 `2>&1`、已包过、续行、花括号不配平、`&` 前面出现引号 —— 全部跳过。
+ * 注释行、行内带 `#`、无 `2>` 重定向、已包过、续行、花括号不配平、`&` 前面出现引号 —— 全部跳过。
  */
 export function isUnguardedNativeLine(line: string): boolean {
   const trimmed = line.trim()
   if (trimmed === '' || trimmed.startsWith('#')) return false
   // 行内任何位置出现 # 都不碰：包进 try 之后，行尾注释会把 `} finally {` 一起注释掉
   if (trimmed.includes('#')) return false
-  if (!trimmed.includes('2>&1')) return false
+  // 必须是 stderr 重定向：2>&1 / 2>$null / 2>file 都会把 native stderr 变成 ErrorRecord
+  if (!/2>/.test(trimmed)) return false
   if (ALREADY_WRAPPED_RE.test(line)) return false
   // 以管道或逗号续行的语句不碰，包起来会把后续行截断
   if (/[|,]\s*$/.test(trimmed)) return false
@@ -319,7 +320,7 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
           list +
           ' 行（共 ' +
           String(guard.lines.length) +
-          ' 处）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>&1` 调外部命令：' +
+          ' 处）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>` 重定向调外部命令：' +
           'PowerShell 5.1 会把 stderr 当终止错误抛出、脚本中途退出。' +
           '已就地包上 try/finally 局部降级（命令、参数、重定向与 $LASTEXITCODE 读取点均未改动）。' +
           '不需要就设 config.guardNativeErrors=false。',
