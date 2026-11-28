@@ -1,7 +1,7 @@
 {
   "name": "@caesarloo/dsh-ps1-bom",
-  "version": "0.1.0",
-  "description": "Add a UTF-8 BOM to .ps1/.psm1 files right after DSH write/edit persists them: a host-layer tools/post-execute plugin that stops Windows PowerShell 5.1 from decoding BOM-less UTF-8 scripts with the system code page (mojibake, and occasionally a real parse error), while keeping a strictly conservative contract (already-BOM, non-UTF-8, excluded dirs, and read/write failures are left untouched).",
+  "version": "0.2.0",
+  "description": "Add a UTF-8 BOM to .ps1/.psm1 files right after DSH write/edit persists them, and downgrade bare `& cmd ... 2>&1` calls inside `$ErrorActionPreference='Stop'` scripts in place (try/finally, Continue): a host-layer tools/post-execute plugin that stops Windows PowerShell 5.1 from decoding BOM-less UTF-8 scripts with the system code page (mojibake, and occasionally a real parse error) and from aborting on native stderr being treated as a terminating error, while keeping a strictly conservative contract (already-BOM, non-UTF-8, excluded dirs, read/write failures, and any line whose intent cannot be proven are left untouched).",
   "keywords": [
     "dsh",
     "deepseek-harness",

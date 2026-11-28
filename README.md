@@ -1,6 +1,6 @@
 # dsh-ps1-bom
 
-DSH（DeepSeek Harness）的 **PowerShell 脚本 BOM 补齐**插件。
+DSH（DeepSeek Harness）的 **PowerShell 脚本落盘整形**插件：补 UTF-8 BOM + 降级 native 调用。
 
 DSH 的 `write` / `edit` 工具统一落 **UTF-8 无 BOM**。Windows PowerShell 5.1 读无 BOM 的
 UTF-8 时会按系统代码页（中文 Windows = GBK）解码，后果分两种：
@@ -10,8 +10,20 @@ UTF-8 时会按系统代码页（中文 Windows = GBK）解码，后果分两种
 - **个别字节组合直接解析失败**：汉字的尾字节落在 `0x5C` 反斜杠或引号/括号位上时，
   语法被打断，脚本跑不起来。
 
-本插件监听 `tools/post-execute`，在 `write` / `edit` 成功落盘 `.ps1` / `.psm1` 之后
-补上三个字节 `EF BB BF`，并在工具结果里追加一行提示。
+另一个坑不在编码上：脚本里写了 `$ErrorActionPreference = 'Stop'` 时，`& 命令 ... 2>&1`
+会把 native 的 stderr 变成 `ErrorRecord`，PowerShell 5.1 随即把它当**终止错误**抛出，脚本
+断在这一行（2026-11-28 实测：`& git ... 2>&1` 直接 exit 1，后续语句一行都不执行）。
+
+本插件监听 `tools/post-execute`，在 `write` / `edit` 成功落盘 `.ps1` / `.psm1` 之后做两件事：
+
+1. **补 BOM**：前置三个字节 `EF BB BF`（已有则跳过）；
+2. **降级 native 调用**（0.2.0 新增，`guardNativeErrors` 可关）：把上面那种裸 `&` 调用就地
+   包上 `try { ... } finally { $ErrorActionPreference = <原值> }`，只改这一段的生效范围。
+   实测同一脚本改前 exit 1、改后 exit 0，且 `$LASTEXITCODE` 与 `2>&1` 捕获到的 stderr 文本
+   都保持原样。
+
+两件事的成败互不影响，也不影响工具本身的成败；任何异常都降级为「不处理」，只记日志
+（fail-open）。工具结果里各追加一行提示（含被改的行号）。
 
 ## 它如何工作
 
@@ -27,15 +39,29 @@ tools/post-execute ──► 判定：工具名 / 扩展名 / 排除规则
         ├─ 不匹配 ──► 原样返回，什么都不做
         │
         ▼
-     读文件 → 已是 BOM？非 UTF-8？读写失败？
+   ① 补 BOM：已是 BOM？非 UTF-8？读写失败？
         │
-        ├─ 是 ──► 原样返回（跳过）
+        ├─ 是 ──► 跳过这一步
         │
         ▼
-  前置三个字节 EF BB BF → 在展示内容末尾追加一行提示
+      前置三个字节 EF BB BF
+        │
+        ▼
+   ② 降级 native 调用（guardNativeErrors）
+        │
+        ├─ 没有 $ErrorActionPreference='Stop' ──► 不动
+        ├─ 该行不带 2>&1 / 不是 `&` 调用 ───────► 不动
+        ├─ 注释行、行内带 #、已包过、续行、
+        │  花括号不配平、`&` 前有引号 ─────────► 不动（宁可漏，不可错）
+        │
+        ▼
+   就地包 try / finally，只改 $ErrorActionPreference 的生效范围
+        │
+        ▼
+   在展示内容末尾追加提示（BOM 一条、降级一条，各自独立）
 ```
 
-判定与写盘是**两件独立的事**：补 BOM 的成败不影响工具本身的成败。任何异常都降级为
+判定与写盘是**两件独立的事**：任何一步的成败都不影响工具本身的成败。任何异常都降级为
 「不处理」，只记日志（fail-open）。
 
 ## 安装
@@ -87,6 +113,7 @@ dsh plugin --profile <活动 profile> add .
         extensions: ['.ps1', '.psm1']
         tools: [write, edit]
         exclude: ['(^|[\\\\/])node_modules([\\\\/]|$)', '(^|[\\\\/])\\.git([\\\\/]|$)']
+        guardNativeErrors: true
 ```
 
 | 键 | 默认 | 说明 |
@@ -95,6 +122,7 @@ dsh plugin --profile <活动 profile> add .
 | `extensions` | `['.ps1', '.psm1']` | 处理的扩展名（小写比对）；要覆盖 `.psd1` 之类就加进来 |
 | `tools` | `['write', 'edit']` | 触发处理的工具名 |
 | `exclude` | `node_modules`、`.git` | 排除路径的正则，不区分大小写 |
+| `guardNativeErrors` | `true` | 是否自动降级 native 调用；`false` 时一个字节都不改脚本内容（只补 BOM） |
 
 ## 边界（明确不做的事）
 
@@ -102,7 +130,11 @@ dsh plugin --profile <活动 profile> add .
 - **纯 ASCII 的 `.ps1` 也会加 BOM**：按扩展名判定，不看内容。若某个仓库明文要求无 BOM，
   把该目录加进 `exclude`，或把 `extensions` 收窄。
 - **只覆盖 `write` / `edit`**：经 `pwsh` 等 shell 直接写的文件不经过本插件，那条通道要自己写 BOM。
-- **不改文件内容**：除前置 BOM 外一个字节不动。
+- **降级不改调用语义**：只改 `$ErrorActionPreference` 的生效范围——命令、参数、重定向、
+  输出对象类型、`$LASTEXITCODE` 的读取点全部原样。**判据不满足即不改**：注释行、行内任何
+  位置出现 `#`、已包过 `try/finally`、以 `|` 或 `,` 续行、花括号不配平（跨行块）、`&` 之前
+  出现引号。宁可漏改，不可误改。
+- **不处理 cmdlet 抛错**：只针对 native 命令的 stderr 这一种情形；`Get-ChildItem 2>&1` 之类不动。
 
 ## 依赖约定
 

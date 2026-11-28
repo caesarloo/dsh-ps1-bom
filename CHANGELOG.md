@@ -1,5 +1,30 @@
 # CHANGELOG
 
+## [0.2.0] — 2026-11-28
+
+新增「降级 native 调用」能力。
+
+- 起因：`$ErrorActionPreference = 'Stop'` 的脚本里写 `& git ... 2>&1` 时，PowerShell 5.1
+  会把 native 的 stderr 当终止错误抛出、脚本断在该行（2026-11-28 实测 exit 1，后续语句
+  一行都不执行）。这类写法在脚本写好的当时不会暴露，要等真跑到那一行才炸。
+- 新能力：检测到「文件里有 `$ErrorActionPreference = 'Stop'`」且「该行是裸 `&` 调用且带
+  `2>&1`」时，就地包上 `try { ... } finally { $ErrorActionPreference = <原值> }`，把这一段
+  的 EAP 临时降成 `'Continue'`（= PowerShell 默认值）。命令、参数、重定向、输出对象类型、
+  `$LASTEXITCODE` 的读取点全部原样。
+- 为什么是 `'Continue'` 而不是 `'SilentlyContinue'`：PS 5.1 实测，前者
+  `$out = & git ... 2>&1` 仍能把 stderr 收进变量（`@($out).Count = 1`），后者会丢掉
+  （`Count = 0`）——脚本写 `2>&1` 本来就是为了捕获它。
+- 保守判据（全部满足才改，宁可漏不可误）：注释行、行内任何位置出现 `#`、已包过
+  `try/finally`、以 `|` 或 `,` 续行、花括号不配平（跨行块）、`&` 之前出现引号——一律跳过。
+  幂等：重复触发不会重复包。
+- 配置：`guardNativeErrors`（默认 `true`）；`false` 时一个字节都不改脚本内容（只补 BOM）。
+- 提示：工具结果里追加一行，含**被改的行号**与关闭开关的写法；与 BOM 提示各自独立。
+- 端到端实测（PS 5.1）：同一脚本改前 `exit=1`、断在第 2 行；改后 `exit=0`、
+  `REACHED-AFTER-CALL` 打印、`LASTEXITCODE=128`、`2>&1` 捕获到 stderr 原文；再处理一次返回
+  `status: none`（幂等）。
+- 契约测试 14 → 31 例：新增 G0–G15，覆盖判据边界、命中与未命中、幂等、CRLF 保留、BOM
+  保留、非 UTF-8、缩进保留、关闭开关、插件链路提示。
+
 ## [0.1.0] — 2026-11-16
 
 首次发布。

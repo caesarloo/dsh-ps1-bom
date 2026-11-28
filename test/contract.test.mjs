@@ -9,7 +9,7 @@ import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-import { apply, ensureBom, getFileArg, name as pluginName, normalizeConfig } from '../dist/index.js'
+import { apply, ensureBom, fixNativeErrors, getFileArg, isUnguardedNativeLine, name as pluginName, normalizeConfig } from '../dist/index.js'
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf])
 const ROOT = join(tmpdir(), 'dsh-ps1-bom-test-' + process.pid)
@@ -284,4 +284,159 @@ test('可配置：extensions / tools / exclude / enabled', async () => {
   const d3 = await h3({ name: 'write', arguments: { file_path: file3 } }, OK_RESULT, async () => ({ kind: 'accept' }))
   assert.equal(d3.content, undefined)
   assert.equal(isBom(file3), false)
+})
+
+// ================================================================
+// guardNativeErrors（0.2.0）：$ErrorActionPreference='Stop' 下的裸 & 调用
+// ================================================================
+
+const STOP_HEAD = "$ErrorActionPreference = 'Stop'\n"
+
+function writePs1(dir, fileName, body) {
+  const file = join(dir, fileName)
+  writeFileSync(file, body, 'utf8')
+  return file
+}
+
+const stripBom = (text) => text.replace(/^\uFEFF/, '')
+
+test('G0 isUnguardedNativeLine 判据边界', () => {
+  assert.equal(isUnguardedNativeLine('$x = & git status 2>&1'), true)
+  assert.equal(isUnguardedNativeLine('  & git status 2>&1'), true)
+  assert.equal(isUnguardedNativeLine('@(...) | & git status 2>&1'), true)
+  assert.equal(isUnguardedNativeLine('# & git status 2>&1'), false, '注释行')
+  assert.equal(isUnguardedNativeLine('$x = & git status'), false, '无 2>&1')
+  assert.equal(isUnguardedNativeLine('Write-Output "& git 2>&1"'), false, '& 在引号里')
+  assert.equal(isUnguardedNativeLine('$x = & git status 2>&1 # note'), false, '行内带 #')
+  assert.equal(isUnguardedNativeLine('$x = & git status 2>&1 |'), false, '续行')
+  assert.equal(isUnguardedNativeLine('$x = & git status 2>&1 | ForEach-Object {'), false, '花括号不配平')
+  assert.equal(isUnguardedNativeLine('Get-ChildItem 2>&1'), false, '非 & 调用')
+})
+
+test('G1 命中：Stop + 裸 `& git ... 2>&1` → 就地包 try/finally 并报行号', () => {
+  const dir = staging('g1')
+  const file = writePs1(dir, 'a.ps1', STOP_HEAD + '$x = & git -C $repo status 2>&1\nWrite-Output done\n')
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [2])
+  const text = readFileSync(file, 'utf8')
+  assert.ok(text.startsWith(STOP_HEAD), '原有头部不变')
+  assert.match(text, /\$__ps1bomPrevEap = \$ErrorActionPreference; \$ErrorActionPreference = 'Continue'/)
+  assert.match(text, /try \{ \$x = & git -C \$repo status 2>&1 \} finally \{ \$ErrorActionPreference = \$__ps1bomPrevEap \}/)
+  assert.match(text, /Write-Output done/)
+})
+
+test('G2 无 $ErrorActionPreference=Stop → 不改（这个坑只在 Stop 下成立）', () => {
+  const dir = staging('g2')
+  const file = writePs1(dir, 'b.ps1', '$x = & git status 2>&1\n')
+  const before = readFileSync(file, 'utf8')
+  assert.equal(fixNativeErrors(file).status, 'none')
+  assert.equal(readFileSync(file, 'utf8'), before)
+})
+
+test('G3 有 Stop 但调用不带 2>&1 → 不改', () => {
+  const file = writePs1(staging('g3'), 'c.ps1', STOP_HEAD + '$x = & git status\n')
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G4 已包过 try/finally → 幂等，不重复包', () => {
+  const body =
+    STOP_HEAD +
+    "$__prev = $ErrorActionPreference; $ErrorActionPreference = 'Continue'\n" +
+    'try { $x = & git status 2>&1 } finally { $ErrorActionPreference = $__prev }\n'
+  const file = writePs1(staging('g4'), 'd.ps1', body)
+  assert.equal(fixNativeErrors(file).status, 'none')
+  assert.equal(readFileSync(file, 'utf8'), body)
+})
+
+test('G5 注释行里的示例 → 不改', () => {
+  const file = writePs1(staging('g5'), 'e.ps1', STOP_HEAD + '# $x = & git status 2>&1\n')
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G6 行尾带 # 注释 → 不改（包进去会把 } finally 一起注释掉）', () => {
+  const file = writePs1(staging('g6'), 'f.ps1', STOP_HEAD + '$x = & git status 2>&1  # 取状态\n')
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G7 花括号不配平（跨行块）→ 不改', () => {
+  const file = writePs1(staging('g7'), 'g.ps1', STOP_HEAD + '$x = & git status 2>&1 | ForEach-Object {\n  $_\n}\n')
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G8 非 & 调用（cmdlet）→ 不改', () => {
+  const file = writePs1(staging('g8'), 'h.ps1', STOP_HEAD + 'Get-ChildItem 2>&1\n')
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G9 guardNativeErrors:false → 插件链路完全不动内容', async () => {
+  const dir = staging('g9')
+  const file = writePs1(dir, 'i.ps1', STOP_HEAD + '$x = & git status 2>&1\n')
+  assert.equal(fixNativeErrors(file, false).status, 'skip')
+
+  const { handler } = makeHandler({ guardNativeErrors: false })
+  await handler({ name: 'write', arguments: { file_path: file } }, OK_RESULT, async () => ({ kind: 'accept' }))
+  assert.equal(stripBom(readFileSync(file, 'utf8')), STOP_HEAD + '$x = & git status 2>&1\n')
+})
+
+test('G10 write 落盘后自动降级，并在结果里给出带行号的提示', async () => {
+  const dir = staging('g10')
+  const file = writePs1(dir, 'j.ps1', STOP_HEAD + '$x = & git status 2>&1\n')
+  const { handler } = makeHandler()
+
+  const decision = await handler(
+    { name: 'write', arguments: { file_path: file } },
+    OK_RESULT,
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(decision.kind, 'accept')
+  const texts = decision.content.map((c) => c.text).join('\n')
+  assert.match(texts, /\[ps1-bom\]/)
+  assert.match(texts, /第 2 行/)
+  assert.match(texts, /guardNativeErrors=false/)
+  assert.match(stripBom(readFileSync(file, 'utf8')), /try \{ \$x = & git status 2>&1 \} finally/)
+})
+
+test('G11 原文件的 CRLF 行尾被保留', () => {
+  const dir = staging('g11')
+  const file = join(dir, 'k.ps1')
+  writeFileSync(file, "$ErrorActionPreference = 'Stop'\r\n$x = & git status 2>&1\r\n", 'utf8')
+  assert.equal(fixNativeErrors(file).status, 'fixed')
+  const text = readFileSync(file, 'utf8')
+  assert.equal((text.match(/\r\n/g) || []).length, (text.match(/\n/g) || []).length, '不应混入裸 LF')
+})
+
+test('G12 已带 BOM 的文件改写后 BOM 仍在', () => {
+  const dir = staging('g12')
+  const file = join(dir, 'l.ps1')
+  writeFileSync(file, Buffer.concat([BOM, Buffer.from(STOP_HEAD + '$x = & git status 2>&1\n', 'utf8')]))
+  assert.equal(fixNativeErrors(file).status, 'fixed')
+  assert.ok(isBom(file))
+})
+
+test('G13 多处命中 → 行号全部报出', () => {
+  const dir = staging('g13')
+  const file = writePs1(dir, 'm.ps1', STOP_HEAD + '$a = & git status 2>&1\n$b = & git log 2>&1\n')
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [2, 3])
+})
+
+test('G14 非 UTF-8 → 不动文件', () => {
+  const dir = staging('g14')
+  const file = join(dir, 'n.ps1')
+  const raw = Buffer.from([0xd6, 0xd0, 0xce, 0xc4, 0x0a])
+  writeFileSync(file, raw)
+  assert.equal(fixNativeErrors(file).status, 'not-utf8')
+  assert.deepEqual(readFileSync(file), raw)
+})
+
+test('G15 缩进保留：块内的调用包裹后缩进不变', () => {
+  const dir = staging('g15')
+  const body = STOP_HEAD + 'if ($x) {\n    $r = & git status 2>&1\n}\n'
+  const file = writePs1(dir, 'o.ps1', body)
+  assert.equal(fixNativeErrors(file).status, 'fixed')
+  const text = readFileSync(file, 'utf8')
+  assert.match(text, /\n {4}\$__ps1bomPrevEap = \$ErrorActionPreference/)
+  assert.match(text, /\n {4}try \{ \$r = & git status 2>&1 \} finally/)
 })

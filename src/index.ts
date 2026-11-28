@@ -9,10 +9,19 @@
  *   - 只有个别字节组合（例如汉字的尾字节落在 0x5C 反斜杠、或落在引号/括号位上）
  *     才会真把语法打断、解析失败。
  *
- * 本插件监听 tools/post-execute（waterfall 契约：exec, result, next），只在工具执行
- * 成功之后补三个字节 EF BB BF。
+ * 本插件监听 tools/post-execute（waterfall 契约：exec, result, next），在工具执行成功
+ * 之后做两件事：
+ *   ① 补 BOM：给 `.ps1`/`.psm1` 前置三个字节 EF BB BF；
+ *   ② 降级 native 调用（0.2.0 新增，`config.guardNativeErrors: false` 可关）：脚本里出现
+ *      `$ErrorActionPreference = 'Stop'` 时，把裸 `& 命令 ... 2>&1` 调用就地包上
+ *      try/finally 局部降级。原因＝`2>&1` 把 native 的 stderr 变成 ErrorRecord，Stop 下
+ *      会被当终止错误抛出，脚本中途退出（2026-11-28 实测：`& git ... 2>&1` 在 Stop
+ *      脚本里直接炸，退出码 1、断在那一行）。
  *
  * 设计边界（都按"宁可不动，绝不改坏"处理）：
+ *   - 降级只改 `$ErrorActionPreference` 的生效范围：命令、参数、重定向、输出对象类型、
+ *     `$LASTEXITCODE` 的读取点全部原样；判据不满足即不改（注释行、行内带 `#`、已包过、
+ *     续行、花括号不配平、`&` 之前出现引号）
  *   - 已带 BOM            → 跳过
  *   - 不是合法 UTF-8 文本  → 跳过（不转码、不猜编码，避免把 GBK 文件改成乱码）
  *   - 读/写失败            → 跳过，只记日志（fail-open，绝不影响工具结果本身）
@@ -41,6 +50,12 @@ export const Config = z.object({
   extensions: z.array(z.string()).default(DEFAULT_EXTS).description('要处理的扩展名（小写比对）。'),
   tools: z.array(z.string()).default(DEFAULT_TOOLS).description('触发处理的工具名。'),
   exclude: z.array(z.string()).default(DEFAULT_EXCLUDE).description('排除路径的正则（不区分大小写）。'),
+  guardNativeErrors: z
+    .boolean()
+    .default(true)
+    .description(
+      '在 $ErrorActionPreference=\'Stop\' 的脚本里，把裸 `& 命令 ... 2>&1` 调用就地包上 try/finally 局部降级；false 时完全不改内容。',
+    ),
 })
 
 export interface Ps1BomConfig {
@@ -48,6 +63,7 @@ export interface Ps1BomConfig {
   extensions?: string[]
   tools?: string[]
   exclude?: string[]
+  guardNativeErrors?: boolean
 }
 
 export interface NormalizedConfig {
@@ -55,6 +71,7 @@ export interface NormalizedConfig {
   extensions: Set<string>
   toolNames: Set<string>
   exclude: RegExp[]
+  guardNativeErrors: boolean
 }
 
 /** 把可能缺项的 config 归一成可用的形态（单测与宿主两边都走这里）。 */
@@ -74,6 +91,7 @@ export function normalizeConfig(config: Ps1BomConfig = {}): NormalizedConfig {
         }
       })
       .filter((re): re is RegExp => re !== null),
+    guardNativeErrors: config.guardNativeErrors !== false,
   }
 }
 
@@ -112,6 +130,127 @@ export function ensureBom(file: string): BomOutcome {
   }
 }
 
+export type GuardStatus = 'fixed' | 'none' | 'not-utf8' | 'skip'
+
+export interface GuardResult {
+  status: GuardStatus
+  /** 被改写的行号（1 基，对应改写前的文件行号）。 */
+  lines: number[]
+}
+
+/** `$ErrorActionPreference` 被赋成 Stop —— native stderr 会变成终止错误的前提。 */
+const STOP_PREF_RE = /\$ErrorActionPreference\s*=\s*['"]Stop['"]/i
+/** 已经包过 try/finally 的行不再动（幂等）。 */
+const ALREADY_WRAPPED_RE = /try\s*\{[\s\S]*\}\s*finally\s*\{/i
+/** `&` 之前只允许这些边界，避免把字符串里的 `&` 当成命令调用。 */
+const AMP_BEFORE_RE = /(?:^|[(){};=|])\s*$/
+
+/**
+ * 一行是否需要降级。判据全是"必须同时成立"，宁可漏改也不误改：
+ * 注释行、行内带 `#`、无 `2>&1`、已包过、续行、花括号不配平、`&` 前面出现引号 —— 全部跳过。
+ */
+export function isUnguardedNativeLine(line: string): boolean {
+  const trimmed = line.trim()
+  if (trimmed === '' || trimmed.startsWith('#')) return false
+  // 行内任何位置出现 # 都不碰：包进 try 之后，行尾注释会把 `} finally {` 一起注释掉
+  if (trimmed.includes('#')) return false
+  if (!trimmed.includes('2>&1')) return false
+  if (ALREADY_WRAPPED_RE.test(line)) return false
+  // 以管道或逗号续行的语句不碰，包起来会把后续行截断
+  if (/[|,]\s*$/.test(trimmed)) return false
+  // 花括号不配平说明是跨行块结构（如 `... | ForEach-Object {`）
+  if ((line.match(/\{/g) ?? []).length !== (line.match(/\}/g) ?? []).length) return false
+  const idx = line.indexOf('&')
+  if (idx < 0) return false
+  const before = line.slice(0, idx)
+  if (/["']/.test(before)) return false
+  return AMP_BEFORE_RE.test(before)
+}
+
+interface LinePiece {
+  body: string
+  eol: string
+}
+
+/** 按行切分并保留每行原始行尾（CRLF / LF 混排都原样写回）。 */
+function splitKeepEol(text: string): LinePiece[] {
+  const pieces: LinePiece[] = []
+  let start = 0
+  while (start < text.length) {
+    const nl = text.indexOf('\n', start)
+    if (nl < 0) {
+      pieces.push({ body: text.slice(start), eol: '' })
+      break
+    }
+    let body = text.slice(start, nl)
+    let eol = '\n'
+    if (body.endsWith('\r')) {
+      body = body.slice(0, -1)
+      eol = '\r\n'
+    }
+    pieces.push({ body, eol })
+    start = nl + 1
+  }
+  return pieces
+}
+
+/**
+ * 给 `$ErrorActionPreference='Stop'` 脚本里的裸 `& 命令 ... 2>&1` 调用做局部降级。
+ *
+ * 为什么是这种改法：`2>&1` 把 native 的 stderr 变成 ErrorRecord，Stop 下直接抛终止错误把
+ * 脚本打断。就地包 try/finally 只改 `$ErrorActionPreference` 的生效范围——命令、参数、
+ * 重定向、输出对象类型、`$LASTEXITCODE` 的读取点全部原样，是能做到的最忠实改法。
+ * （改成调用 helper 函数会改变返回类型：string[] -> string，不算等价，故不采用。）
+ *
+ * 降级值用 `'Continue'`（= PowerShell 默认值）而不是 `'SilentlyContinue'`：2026-11-28 在
+ * PS 5.1 上实测，前者 `$out = & git ... 2>&1` 仍能把 stderr 文本收进变量（`@($out).Count=1`），
+ * 后者会把它丢掉（`Count=0`）——脚本写 `2>&1` 本就是为了捕获 stderr，丢内容等于改了行为。
+ */
+export function fixNativeErrors(file: string, enabled = true): GuardResult {
+  if (!enabled) return { status: 'skip', lines: [] }
+  let buf: Buffer
+  try {
+    buf = readFileSync(file)
+  } catch {
+    return { status: 'skip', lines: [] }
+  }
+  const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf
+  const content = hasBom ? buf.subarray(3) : buf
+  let text: string
+  try {
+    text = new TextDecoder('utf-8', { fatal: true }).decode(content)
+  } catch {
+    return { status: 'not-utf8', lines: [] }
+  }
+  if (!STOP_PREF_RE.test(text)) return { status: 'none', lines: [] }
+
+  const pieces = splitKeepEol(text)
+  const hits: number[] = []
+  const out: string[] = []
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i]
+    const line = piece.body
+    if (!isUnguardedNativeLine(line)) {
+      out.push(line + piece.eol)
+      continue
+    }
+    const indent = line.match(/^\s*/)?.[0] ?? ''
+    const code = line.slice(indent.length).replace(/\s+$/, '')
+    hits.push(i + 1)
+    out.push(`${indent}$__ps1bomPrevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'${piece.eol}`)
+    out.push(`${indent}try { ${code} } finally { $ErrorActionPreference = $__ps1bomPrevEap }${piece.eol}`)
+  }
+  if (hits.length === 0) return { status: 'none', lines: [] }
+
+  const next = out.join('')
+  try {
+    writeFileSync(file, hasBom ? Buffer.concat([BOM, Buffer.from(next, 'utf8')]) : Buffer.from(next, 'utf8'))
+  } catch {
+    return { status: 'skip', lines: [] }
+  }
+  return { status: 'fixed', lines: hits }
+}
+
 export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
   const settings = normalizeConfig(config)
   if (!settings.enabled) return
@@ -145,15 +284,48 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
 
     // 3) 补 BOM：独立 try＋独立结论，失败静默
     if (!file) return downstream
-    let outcome: BomOutcome = 'skip'
+    let bomOutcome: BomOutcome = 'skip'
     try {
-      outcome = ensureBom(file)
+      bomOutcome = ensureBom(file)
     } catch {
-      outcome = 'skip'
+      bomOutcome = 'skip'
     }
-    if (outcome !== 'added') return downstream
 
-    log(`[ps1-bom] 已补 UTF-8 BOM: ${file}`)
+    // 4) 降级 native 调用：同样独立 try＋独立结论，失败静默
+    let guard: GuardResult = { status: 'skip', lines: [] }
+    try {
+      guard = fixNativeErrors(file, settings.guardNativeErrors)
+    } catch {
+      guard = { status: 'skip', lines: [] }
+    }
+
+    const notes: string[] = []
+    if (bomOutcome === 'added') {
+      log(`[ps1-bom] 已补 UTF-8 BOM: ${file}`)
+      notes.push(
+        '\n[ps1-bom] ' +
+          file +
+          ' 已自动补上 UTF-8 BOM（Windows PowerShell 5.1 解析中文脚本需要它）。' +
+          '如果紧接着的 edit 报“文件自读取后已被修改”，先 read 一次再改。',
+      )
+    }
+    if (guard.status === 'fixed') {
+      const list = guard.lines.join('、')
+      log(`[ps1-bom] 已降级 ${guard.lines.length} 处 native 调用: ${file} 第 ${list} 行`)
+      notes.push(
+        '\n[ps1-bom] ' +
+          file +
+          ' 第 ' +
+          list +
+          ' 行（共 ' +
+          String(guard.lines.length) +
+          ' 处）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>&1` 调外部命令：' +
+          'PowerShell 5.1 会把 stderr 当终止错误抛出、脚本中途退出。' +
+          '已就地包上 try/finally 局部降级（命令、参数、重定向与 $LASTEXITCODE 读取点均未改动）。' +
+          '不需要就设 config.guardNativeErrors=false。',
+      )
+    }
+    if (notes.length === 0) return downstream
 
     // 提示走「展示内容追加」，不走 additionalContexts —— 后者类型是 UserMessage[]，
     // 塞字符串会让宿主读 entry.source.kind 时抛 TypeError，整轮 turn 失败
@@ -171,13 +343,8 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
     if (downstream.kind === 'accept' && acceptLike.value === undefined) {
       const base = acceptLike.content ?? result.content
       if (Array.isArray(base)) {
-        const note = {
-          type: 'text' as const,
-          text:
-            `\n[ps1-bom] ${file} 已自动补上 UTF-8 BOM（Windows PowerShell 5.1 解析中文脚本需要它）。` +
-            `如果紧接着的 edit 报“文件自读取后已被修改”，先 read 一次再改。`,
-        }
-        return { ...downstream, content: [...base, note] } as typeof downstream
+        const extra = notes.map((text) => ({ type: 'text' as const, text }))
+        return { ...downstream, content: [...base, ...extra] } as typeof downstream
       }
     }
     return downstream
