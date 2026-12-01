@@ -5,7 +5,7 @@
 
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdirSync, writeFileSync, readFileSync } from 'node:fs'
+import { mkdirSync, readdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
@@ -320,6 +320,7 @@ test('G1 命中：Stop + 裸 `& git ... 2>&1` → 就地包 try/finally 并报�
   const r = fixNativeErrors(file)
   assert.equal(r.status, 'fixed')
   assert.deepEqual(r.lines, [2])
+  assert.deepEqual(r.linesAfter, [3], '改写后 try 在第 3 行')
   const text = readFileSync(file, 'utf8')
   assert.ok(text.startsWith(STOP_HEAD), '原有头部不变')
   assert.match(text, /\$__ps1bomPrevEap = \$ErrorActionPreference; \$ErrorActionPreference = 'Continue'/)
@@ -393,7 +394,8 @@ test('G10 write 落盘后自动降级，并在结果里给出带行号的提示'
   assert.equal(decision.kind, 'accept')
   const texts = decision.content.map((c) => c.text).join('\n')
   assert.match(texts, /\[ps1-bom\]/)
-  assert.match(texts, /第 2 行/)
+  // 行号按改写后的文件计：原第 2 行被拆成「赋值行 + try 行」，try 在改写后的第 3 行
+  assert.match(texts, /第 3 行/)
   assert.match(texts, /guardNativeErrors=false/)
   assert.match(stripBom(readFileSync(file, 'utf8')), /try \{ \$x = & git status 2>&1 \} finally/)
 })
@@ -421,6 +423,7 @@ test('G13 多处命中 → 行号全部报出', () => {
   const r = fixNativeErrors(file)
   assert.equal(r.status, 'fixed')
   assert.deepEqual(r.lines, [2, 3])
+  assert.deepEqual(r.linesAfter, [3, 5], '第二处改写后位于第 5 行')
 })
 
 test('G14 非 UTF-8 → 不动文件', () => {
@@ -440,4 +443,113 @@ test('G15 缩进保留：块内的调用包裹后缩进不变', () => {
   const text = readFileSync(file, 'utf8')
   assert.match(text, /\n {4}\$__ps1bomPrevEap = \$ErrorActionPreference/)
   assert.match(text, /\n {4}try \{ \$r = & git status 2>&1 \} finally/)
+})
+
+// ================================================================
+// 跨行上下文（发布前修复）：here-string / 未闭合括号续行 / Stop 作用域
+// ================================================================
+
+test('G16 here-string 内容行不被当成代码改写', () => {
+  const dir = staging('g16')
+  const body = STOP_HEAD + '$s = @"\n& git status 2>&1\n"@\nWrite-Output ("STR=" + $s)\n'
+  const file = writePs1(dir, 'q.ps1', body)
+  assert.equal(fixNativeErrors(file).status, 'none')
+  assert.equal(stripBom(readFileSync(file, 'utf8')), body, '文件逐字节不变')
+})
+
+test('G17 here-string 结束后的真实调用仍然改写', () => {
+  const dir = staging('g17')
+  const body = STOP_HEAD + '$s = @"\n& git status 2>&1\n"@\n$x = & git log -1 2>&1\n'
+  const file = writePs1(dir, 'r.ps1', body)
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [5], '只改 here-string 之后那一行')
+  assert.ok(readFileSync(file, 'utf8').includes('& git status 2>&1'), 'here-string 内容原样保留')
+})
+
+test('G18 上一行未闭合 ( 时，续行里的裸调用不改（否则把语法写坏）', () => {
+  const dir = staging('g18')
+  const body = STOP_HEAD + 'Write-Output -InputObject (\n& git status 2>&1\n)\n'
+  const file = writePs1(dir, 's.ps1', body)
+  assert.equal(fixNativeErrors(file).status, 'none')
+  assert.equal(stripBom(readFileSync(file, 'utf8')), body)
+})
+
+test('G19 数组子表达式 @( 跨行时不改（续行上下文一律不碰）', () => {
+  const dir = staging('g19')
+  const body = STOP_HEAD + '$x = @(\n& git status 2>&1\n)\n'
+  const file = writePs1(dir, 't.ps1', body)
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G20 Stop 作用域按块判定：函数外、函数内 Stop 之前的调用都不改', () => {
+  const dir = staging('g20')
+  const body =
+    "$ErrorActionPreference = 'SilentlyContinue'\n" +
+    '& git status 2>&1\n' +
+    'function F {\n' +
+    "  $ErrorActionPreference = 'Stop'\n" +
+    '  & git log -1 2>&1\n' +
+    '}\n'
+  const file = writePs1(dir, 'u.ps1', body)
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [5], '只改函数 F 内、Stop 之后那一行')
+  const text = readFileSync(file, 'utf8')
+  assert.ok(text.startsWith("$ErrorActionPreference = 'SilentlyContinue'\n& git status 2>&1\n"), '顶层调用保持原样')
+})
+
+test('G21 顶层 Stop 仍覆盖函数定义内部的调用', () => {
+  const dir = staging('g21')
+  const body = STOP_HEAD + 'function F {\n  & git log -1 2>&1\n}\n'
+  const file = writePs1(dir, 'v.ps1', body)
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [3])
+})
+
+test('G22 注释里提到 $ErrorActionPreference=Stop 不算（不会触发全文改写）', () => {
+  const dir = staging('g22')
+  const body = "# $ErrorActionPreference = 'Stop' 是前提\n$x = & git status 2>&1\n"
+  const file = writePs1(dir, 'w.ps1', body)
+  assert.equal(fixNativeErrors(file).status, 'none')
+})
+
+test('G23 原子写：改写后目录里没有临时文件残留', () => {
+  const dir = staging('g23')
+  const file = writePs1(dir, 'x.ps1', STOP_HEAD + '$x = & git status 2>&1\n')
+  assert.equal(fixNativeErrors(file).status, 'fixed')
+  const leftovers = readdirSync(dir).filter((name) => name.includes('.ps1bom-'))
+  assert.deepEqual(leftovers, [])
+})
+
+test('G24 单行 if 与分号多语句仍然正常改写（回归基线）', () => {
+  const dir = staging('g24')
+  const body = STOP_HEAD + 'if ($true) { & git status 2>&1 }\n& git log -1 2>&1; Write-Output "x"\n'
+  const file = writePs1(dir, 'y.ps1', body)
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [2, 3])
+})
+
+test('G25 行尾恰为 `"abc@"` 的普通字符串不会被误判成 here-string 起点', () => {
+  const dir = staging('g25')
+  const body = STOP_HEAD + 'Write-Output "abc@"\n$x = & git status 2>&1\n'
+  const file = writePs1(dir, 'z.ps1', body)
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [3], '后续真实调用仍要处理')
+})
+
+test('G26 Stop 赋值之前的调用不改（按执行顺序）', () => {
+  const dir = staging('g26')
+  const body =
+    "$ErrorActionPreference = 'SilentlyContinue'\n" +
+    '& git status 2>&1\n' +
+    "$ErrorActionPreference = 'Stop'\n" +
+    '& git log -1 2>&1\n'
+  const file = writePs1(dir, 'zz.ps1', body)
+  const r = fixNativeErrors(file)
+  assert.equal(r.status, 'fixed')
+  assert.deepEqual(r.lines, [4], '只改 Stop 之后那一行')
 })

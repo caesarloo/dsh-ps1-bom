@@ -22,6 +22,9 @@
  *   - 降级只改 `$ErrorActionPreference` 的生效范围：命令、参数、重定向、输出对象类型、
  *     `$LASTEXITCODE` 的读取点全部原样；判据不满足即不改（注释行、行内带 `#`、已包过、
  *     续行、花括号不配平、`&` 之前出现引号）
+ *   - 跨行上下文一律不碰（发布前修复）：here-string（`@"…"@`）内容行、进入时 `(`/`[` 尚未闭合的
+ *     表达式续行、不在 `$ErrorActionPreference='Stop'` 作用域内的行——后者按花括号块判定，
+ *     不再「文件里出现过 Stop 就全改」
  *   - 已带 BOM            → 跳过
  *   - 不是合法 UTF-8 文本  → 跳过（不转码、不猜编码，避免把 GBK 文件改成乱码）
  *   - 读/写失败            → 跳过，只记日志（fail-open，绝不影响工具结果本身）
@@ -31,7 +34,7 @@
  *   - 只处理 write/edit 工具；经 pwsh 等 shell 写的文件不在本插件范围（那条通道应自行写 BOM）
  */
 
-import { readFileSync, writeFileSync } from 'node:fs'
+import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
 import { extname } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
@@ -106,6 +109,31 @@ export function getFileArg(args: unknown): string | null {
   return null
 }
 
+/**
+ * 原子写：先写同目录临时文件再 rename 覆盖。进程中途被杀也不会留下半截文件；
+ * rename 在 Windows 上可覆盖已存在文件，被占用时回落为直接覆盖写。
+ */
+function writeFileAtomic(file: string, data: Buffer): boolean {
+  const tmp = `${file}.ps1bom-${process.pid}-${Date.now()}.tmp`
+  try {
+    writeFileSync(tmp, data)
+    renameSync(tmp, file)
+    return true
+  } catch {
+    try {
+      unlinkSync(tmp)
+    } catch {
+      /* 临时文件可能根本没建出来 */
+    }
+    try {
+      writeFileSync(file, data)
+      return true
+    } catch {
+      return false
+    }
+  }
+}
+
 export type BomOutcome = 'added' | 'already' | 'not-utf8' | 'skip'
 
 /** 给一个文件补 BOM。只做三字节加码，绝不转码；失败一律返回 skip。 */
@@ -123,8 +151,7 @@ export function ensureBom(file: string): BomOutcome {
     return 'not-utf8'
   }
   try {
-    writeFileSync(file, Buffer.concat([BOM, buf]))
-    return 'added'
+    return writeFileAtomic(file, Buffer.concat([BOM, buf])) ? 'added' : 'skip'
   } catch {
     return 'skip'
   }
@@ -134,8 +161,10 @@ export type GuardStatus = 'fixed' | 'none' | 'not-utf8' | 'skip'
 
 export interface GuardResult {
   status: GuardStatus
-  /** 被改写的行号（1 基，对应改写前的文件行号）。 */
+  /** 被改写的行号（1 基，对应**改写前**的文件行号）。 */
   lines: number[]
+  /** 改写后 `try {` 所在的行号（1 基），用来在当前文件里直接定位。 */
+  linesAfter: number[]
 }
 
 /** `$ErrorActionPreference` 被赋成 Stop —— native stderr 会变成终止错误的前提。 */
@@ -195,6 +224,155 @@ function splitKeepEol(text: string): LinePiece[] {
   return pieces
 }
 
+/** 一次逐行扫描的结果。 */
+interface LineScan {
+  /** 去掉字符串与注释后的代码字符，只用于括号计数。 */
+  code: string
+  /** 去掉注释但保留字符串文本，用于识别 `$ErrorActionPreference = 'Stop'`。 */
+  noComment: string
+}
+
+/**
+ * 逐字符扫描一行：剥离单/双引号字符串（PowerShell 里单引号用 `''` 转义、双引号用反引号与 `""` 转义），
+ * 并在字符串外的 `#` 处截断注释。括号计数只认 `code`；Stop 赋值只认 `noComment`（注释里提到 Stop 不算）。
+ */
+function scanLine(line: string): LineScan {
+  let code = ''
+  let noComment = ''
+  let i = 0
+  while (i < line.length) {
+    const ch = line[i]
+    if (ch === "'" || ch === '"') {
+      const quote = ch
+      const start = i
+      i += 1
+      while (i < line.length) {
+        if (quote === '"' && line[i] === '`') {
+          i += 2
+          continue
+        }
+        if (line[i] === quote) {
+          if (line[i + 1] === quote) {
+            i += 2
+            continue
+          }
+          i += 1
+          break
+        }
+        i += 1
+      }
+      noComment += line.slice(start, i)
+      continue
+    }
+    if (ch === '#') break
+    code += ch
+    noComment += ch
+    i += 1
+  }
+  return { code, noComment }
+}
+
+interface BlockFrame {
+  id: number
+  /** 该块内**第一次**出现 `$ErrorActionPreference='Stop'` 的行号（1 基）；0 表示没出现。 */
+  firstStop: number
+}
+
+export interface LineContext {
+  /** 进入该行时已在 here-string 内部：本行是字符串内容，绝不能当代码改。 */
+  inHereString: boolean
+  /** 本行是 here-string 的起始行（`@"` / `@'`），其后内容同样不参与代码分析。 */
+  hereStringStart: boolean
+  /** 进入该行时未闭合的 `(` / `[` 深度；>0 表示本行是上一条语句的续行。 */
+  parenDepth: number
+  /**
+   * 本行是否处在 `$ErrorActionPreference='Stop'` 的生效范围内：所在块链上有块在**本行之前**
+   * （或本行）赋过 Stop。函数内的 Stop 不波及函数外。
+   */
+  inStopScope: boolean
+}
+
+/**
+ * 跨行上下文分析。有三件事单行判据看不出来，但决定改写会不会坏事：
+ *   ① here-string（`@"…"@` / `@'…'@`）内部的行是字符串内容，改了就改坏字符串；
+ *   ② 上一行以未闭合的 `(` / `[` 结尾时，本行是表达式续行，插语句会直接把语法写坏；
+ *   ③ `$ErrorActionPreference='Stop'` 是变量作用域，只影响它所在的块（及其子块）、且只影响
+ *      赋值**之后**执行到的语句。
+ *
+ * 花括号块只用来判 Stop 作用域，不用来禁止改写——块内是独立语句，插入 try/finally 合法。
+ * 顺序判据按行号近似（函数体在调用时才执行，但函数体内的调用仍排在其 Stop 之后）；
+ * 解析不清的形态一律按「不处理」收口（宁可漏改）。
+ */
+export function analyzeContext(pieces: LinePiece[]): LineContext[] {
+  const root: BlockFrame = { id: 0, firstStop: 0 }
+  const stack: BlockFrame[] = [root]
+  const blocks = new Map<number, BlockFrame>([[0, root]])
+  const rows: {
+    lineNo: number
+    path: number[]
+    parenDepth: number
+    inHereString: boolean
+    hereStringStart: boolean
+  }[] = []
+  let parenDepth = 0
+  let nextId = 1
+  let here: '"' | "'" | null = null
+
+  for (let idx = 0; idx < pieces.length; idx++) {
+    const lineNo = idx + 1
+    const line = pieces[idx].body
+    const path = stack.map((b) => b.id)
+
+    if (here !== null) {
+      // 结束符必须与起始引号同种；PS 5.1 要求顶格，这里按 trim 后比对，容忍缩进写法
+      const t = line.trim()
+      if ((here === '"' && t === '"@') || (here === "'" && t === "'@")) here = null
+      rows.push({ lineNo, path, parenDepth, inHereString: true, hereStringStart: false })
+      continue
+    }
+
+    // 起始标记要求 `@` 前面是行首或空白（`$x = @"` 合法；行尾的 `"abc@"` 不算），
+    // 避免把以 `@"` 结尾的普通字符串误判成 here-string 起点
+    const start = /(?:^|\s)@(["'])\s*$/.exec(line)
+    if (start) {
+      here = start[1] as '"' | "'"
+      rows.push({ lineNo, path, parenDepth, inHereString: false, hereStringStart: true })
+      continue
+    }
+
+    const depthBefore = parenDepth
+    const { code, noComment } = scanLine(line)
+    // 单行内既开/闭块又出现 Stop 时作用域归属算不准：跳过标记（保守漏改，不让它扩散到别的块）
+    if (STOP_PREF_RE.test(noComment) && !/[{}]/.test(code)) {
+      const top = stack[stack.length - 1]
+      if (top.firstStop === 0) top.firstStop = lineNo
+    }
+    for (const ch of code) {
+      if (ch === '(' || ch === '[') parenDepth += 1
+      else if (ch === ')' || ch === ']') parenDepth = parenDepth > 0 ? parenDepth - 1 : 0
+      else if (ch === '{') {
+        const frame: BlockFrame = { id: nextId++, firstStop: 0 }
+        blocks.set(frame.id, frame)
+        stack.push(frame)
+      } else if (ch === '}') {
+        if (stack.length > 1) stack.pop()
+      }
+    }
+    rows.push({ lineNo, path, parenDepth: depthBefore, inHereString: false, hereStringStart: false })
+  }
+
+  // 第二遍：块链上是否有 Stop（且 Stop 必须在执行到本行之前）要等整个文件扫完才知道
+  return rows.map((row) => ({
+    inHereString: row.inHereString,
+    hereStringStart: row.hereStringStart,
+    parenDepth: row.parenDepth,
+    inStopScope: row.path.some((id) => {
+      const frame = blocks.get(id)
+      return frame !== undefined && frame.firstStop > 0 && frame.firstStop <= row.lineNo
+    }),
+  }))
+}
+
 /**
  * 给 `$ErrorActionPreference='Stop'` 脚本里的裸 `& 命令 ... 2>&1` 调用做局部降级。
  *
@@ -208,12 +386,12 @@ function splitKeepEol(text: string): LinePiece[] {
  * 后者会把它丢掉（`Count=0`）——脚本写 `2>&1` 本就是为了捕获 stderr，丢内容等于改了行为。
  */
 export function fixNativeErrors(file: string, enabled = true): GuardResult {
-  if (!enabled) return { status: 'skip', lines: [] }
+  if (!enabled) return { status: 'skip', lines: [], linesAfter: [] }
   let buf: Buffer
   try {
     buf = readFileSync(file)
   } catch {
-    return { status: 'skip', lines: [] }
+    return { status: 'skip', lines: [], linesAfter: [] }
   }
   const hasBom = buf.length >= 3 && buf[0] === 0xef && buf[1] === 0xbb && buf[2] === 0xbf
   const content = hasBom ? buf.subarray(3) : buf
@@ -221,35 +399,42 @@ export function fixNativeErrors(file: string, enabled = true): GuardResult {
   try {
     text = new TextDecoder('utf-8', { fatal: true }).decode(content)
   } catch {
-    return { status: 'not-utf8', lines: [] }
+    return { status: 'not-utf8', lines: [], linesAfter: [] }
   }
-  if (!STOP_PREF_RE.test(text)) return { status: 'none', lines: [] }
+  if (!STOP_PREF_RE.test(text)) return { status: 'none', lines: [], linesAfter: [] }
 
   const pieces = splitKeepEol(text)
+  const contexts = analyzeContext(pieces)
   const hits: number[] = []
+  const hitsAfter: number[] = []
   const out: string[] = []
   for (let i = 0; i < pieces.length; i++) {
     const piece = pieces[i]
     const line = piece.body
-    if (!isUnguardedNativeLine(line)) {
+    const ctx = contexts[i]
+    // 跨行上下文先挡：here-string 内容与表达式续行插语句必坏；不在 Stop 作用域也不该改
+    if (ctx.inHereString || ctx.hereStringStart || ctx.parenDepth > 0 || !ctx.inStopScope || !isUnguardedNativeLine(line)) {
       out.push(line + piece.eol)
       continue
     }
     const indent = line.match(/^\s*/)?.[0] ?? ''
     const code = line.slice(indent.length).replace(/\s+$/, '')
     hits.push(i + 1)
+    hitsAfter.push(out.length + 2)
     out.push(`${indent}$__ps1bomPrevEap = $ErrorActionPreference; $ErrorActionPreference = 'Continue'${piece.eol}`)
     out.push(`${indent}try { ${code} } finally { $ErrorActionPreference = $__ps1bomPrevEap }${piece.eol}`)
   }
-  if (hits.length === 0) return { status: 'none', lines: [] }
+  if (hits.length === 0) return { status: 'none', lines: [], linesAfter: [] }
 
   const next = out.join('')
   try {
-    writeFileSync(file, hasBom ? Buffer.concat([BOM, Buffer.from(next, 'utf8')]) : Buffer.from(next, 'utf8'))
+    if (!writeFileAtomic(file, hasBom ? Buffer.concat([BOM, Buffer.from(next, 'utf8')]) : Buffer.from(next, 'utf8'))) {
+      return { status: 'skip', lines: [], linesAfter: [] }
+    }
   } catch {
-    return { status: 'skip', lines: [] }
+    return { status: 'skip', lines: [], linesAfter: [] }
   }
-  return { status: 'fixed', lines: hits }
+  return { status: 'fixed', lines: hits, linesAfter: hitsAfter }
 }
 
 export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
@@ -293,11 +478,11 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
     }
 
     // 4) 降级 native 调用：同样独立 try＋独立结论，失败静默
-    let guard: GuardResult = { status: 'skip', lines: [] }
+    let guard: GuardResult = { status: 'skip', lines: [], linesAfter: [] }
     try {
       guard = fixNativeErrors(file, settings.guardNativeErrors)
     } catch {
-      guard = { status: 'skip', lines: [] }
+      guard = { status: 'skip', lines: [], linesAfter: [] }
     }
 
     const notes: string[] = []
@@ -311,7 +496,7 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
       )
     }
     if (guard.status === 'fixed') {
-      const list = guard.lines.join('、')
+      const list = (guard.linesAfter.length ? guard.linesAfter : guard.lines).join('、')
       log(`[ps1-bom] 已降级 ${guard.lines.length} 处 native 调用: ${file} 第 ${list} 行`)
       notes.push(
         '\n[ps1-bom] ' +
@@ -320,7 +505,7 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
           list +
           ' 行（共 ' +
           String(guard.lines.length) +
-          ' 处）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>` 重定向调外部命令：' +
+          ' 处，行号按改写后的文件计）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>` 重定向调外部命令：' +
           'PowerShell 5.1 会把 stderr 当终止错误抛出、脚本中途退出。' +
           '已就地包上 try/finally 局部降级（命令、参数、重定向与 $LASTEXITCODE 读取点均未改动）。' +
           '不需要就设 config.guardNativeErrors=false。',
