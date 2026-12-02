@@ -465,25 +465,30 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
       file = null
     }
 
-    // 2) 下游只调用一次；它的错误照常向上传播（next 不能在 catch 里二次调用）
+    // 2) 先处理文件，再让下游跑（2026-12-02 修）：
+    //    下游处理器（如 skill-audit）会在 next() 里审核同一个文件；把补 BOM / 降级放在 next() 之后，
+    //    下游看到的永远是没有 BOM 的中间态。2026-12-02 实测：skill-audit 的首次审核与重审都报
+    //    「缺少 UTF-8 BOM」，而 BOM 是在它返回之后才被补上的。处理必须在 next() 之前完成，
+    //    这样无论两个插件谁排在前面，下游拿到的都是最终内容。
+    let bomOutcome: BomOutcome = 'skip'
+    let guard: GuardResult = { status: 'skip', lines: [], linesAfter: [] }
+    if (file) {
+      try {
+        bomOutcome = ensureBom(file)
+      } catch {
+        bomOutcome = 'skip'
+      }
+      try {
+        guard = fixNativeErrors(file, settings.guardNativeErrors)
+      } catch {
+        guard = { status: 'skip', lines: [], linesAfter: [] }
+      }
+    }
+
+    // 3) 下游只调用一次；它的错误照常向上传播（next 不能在 catch 里二次调用）
     const downstream = await next()
 
-    // 3) 补 BOM：独立 try＋独立结论，失败静默
     if (!file) return downstream
-    let bomOutcome: BomOutcome = 'skip'
-    try {
-      bomOutcome = ensureBom(file)
-    } catch {
-      bomOutcome = 'skip'
-    }
-
-    // 4) 降级 native 调用：同样独立 try＋独立结论，失败静默
-    let guard: GuardResult = { status: 'skip', lines: [], linesAfter: [] }
-    try {
-      guard = fixNativeErrors(file, settings.guardNativeErrors)
-    } catch {
-      guard = { status: 'skip', lines: [], linesAfter: [] }
-    }
 
     const notes: string[] = []
     if (bomOutcome === 'added') {
