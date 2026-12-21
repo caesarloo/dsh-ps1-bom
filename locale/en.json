@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PowerShell script BOM",
+    "description": "Adds a UTF-8 BOM after write/edit saves .ps1 or .psm1 files, and downgrades bare `&` native-command calls with stderr redirects inside `$ErrorActionPreference = 'Stop'` scripts so Windows PowerShell 5.1 does not abort on them."
+  }
+}

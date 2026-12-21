@@ -1,5 +1,12 @@
 # CHANGELOG
 
+## [0.2.3] — 2026-12-21
+
+**补插件目录的中英文显示元数据（patch）。**
+
+- 新增 `locale/zh.json` 与 `locale/en.json` 的 `meta.title`、`meta.description`，并在 `package.json` 的 `exports` 与 `files` 中导出、打包：DSH 插件目录在中文界面显示「PowerShell 脚本 BOM」，英文界面显示 "PowerShell script BOM"，不再显示包名。
+- 仅影响插件目录与设置里的显示名称和说明；补 BOM 与降级 native 调用的行为、配置项与提示文案不变。版本号 0.2.2 → 0.2.3（显示元数据补充，patch）。
+
 ## [0.2.2] — 2026-12-21
 
 补 DSH 版本兼容范围声明：`engines.dsh` = `^0.3.0-rc.4`。

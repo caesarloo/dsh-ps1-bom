@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "PowerShell 脚本 BOM",
+    "description": "在 write/edit 保存 .ps1 或 .psm1 文件后自动补 UTF-8 BOM，并把 `$ErrorActionPreference = 'Stop'` 脚本里带 stderr 重定向的裸 `&` 原生命令调用临时降级为 Continue，避免 Windows PowerShell 5.1 误当终止错误。"
+  }
+}
