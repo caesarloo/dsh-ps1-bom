@@ -1,19 +1,15 @@
 # CHANGELOG
 
-## [0.2.3] — 2026-12-21
-
-**补插件目录的中英文显示元数据（patch）。**
-
-- 新增 `locale/zh.json` 与 `locale/en.json` 的 `meta.title`、`meta.description`，并在 `package.json` 的 `exports` 与 `files` 中导出、打包：DSH 插件目录在中文界面显示「PowerShell 脚本 BOM」，英文界面显示 "PowerShell script BOM"，不再显示包名。
-- 仅影响插件目录与设置里的显示名称和说明；补 BOM 与降级 native 调用的行为、配置项与提示文案不变。版本号 0.2.2 → 0.2.3（显示元数据补充，patch）。
-
 ## [0.2.2] — 2026-12-21
 
-补 DSH 版本兼容范围声明：`engines.dsh` = `^0.3.0-rc.4`。
+补 DSH 版本兼容范围声明，并补插件目录的中英文显示元数据。
 
+- 新增 `locale/zh.json` 与 `locale/en.json` 的 `meta.title`、`meta.description`，并在 `package.json` 的 `exports` 与 `files` 中导出、打包：DSH 插件目录在中文界面显示「PowerShell 脚本 BOM」，英文界面显示 "PowerShell script BOM"，不再显示包名。
+- 仅影响插件目录与设置里的显示名称和说明；补 BOM 与降级 native 调用的行为、配置项与提示文案不变。
+- 补 DSH 版本兼容范围声明：`engines.dsh` = `^0.3.0-rc.4`。
 - 起因：此前未声明 `engines.dsh`，也没有 `@deepseek-ai/dsh-*` 的 peer 依赖，DSH 的版本检查对本插件不设限制，任何版本都会放行。本次在运行中的 DSH 0.3.0-rc.4 上实测：用 `write` 写一个 `.ps1` 后，插件正常补上 UTF-8 BOM 并在结果末尾追加提示。
 - 现在 `package.json` 的 `engines.dsh` 声明支持的 DSH 范围：`^0.3.0-rc.4`（下界取本次实测的运行版本，预发布后缀写全）；不满足该范围的 DSH 不会加载本插件。以后要放宽范围，先在对应的 DSH 版本上实测。
-- 插件行为、配置项、提示文案与源码均未改动。
+- DSH 版本声明这项改动不涉及插件行为、配置项、提示文案与运行时源码。本 0.2.2 一并包含显示元数据补充（patch）；0.2.3 未发布，已撤销。
 
 ## [0.2.1] — 2026-12-02
 
