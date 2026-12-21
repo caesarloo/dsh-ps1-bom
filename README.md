@@ -151,6 +151,7 @@ dsh plugin --profile <活动 profile> add .
 
 - 运行时只依赖 Node 内置模块（`node:fs`、`node:path`），零第三方运行时依赖。
 - `@deepseek-ai/cordis` 作为 peer 依赖，只提供插件类型。
+- DSH 版本：`package.json` 的 `engines.dsh` 声明为 `^0.3.0-rc.4`（下界为 2026-12-21 实测的运行版本）；只有满足该范围的 DSH 版本才会加载本插件，要放宽范围须先在目标版本实测。
 
 ## License
 
