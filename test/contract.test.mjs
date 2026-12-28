@@ -9,7 +9,7 @@ import { mkdirSync, readdirSync, writeFileSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 
-import { apply, ensureBom, fixNativeErrors, getFileArg, isUnguardedNativeLine, name as pluginName, normalizeConfig } from '../dist/index.js'
+import { apply, ensureBom, fixNativeErrors, getApplyPatchFiles, getCandidateFiles, getFileArg, isUnguardedNativeLine, name as pluginName, normalizeConfig } from '../dist/index.js'
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf])
 const ROOT = join(tmpdir(), 'dsh-ps1-bom-test-' + process.pid)
@@ -552,4 +552,101 @@ test('G26 Stop 赋值之前的调用不改（按执行顺序）', () => {
   const r = fixNativeErrors(file)
   assert.equal(r.status, 'fixed')
   assert.deepEqual(r.lines, [4], '只改 Stop 之后那一行')
+})
+
+test('apply_patch 补丁解析：Add / Update / Move 的目标路径，跳过删除与带 Move 的旧路径', () => {
+  const patch = [
+    '*** Begin Patch',
+    '*** Add File: new.ps1',
+    '+Write-Output 1',
+    '*** Update File: old.ps1',
+    '*** Move to: moved.ps1',
+    '@@',
+    '-x',
+    '+y',
+    '*** Update File: plain.ps1',
+    '@@',
+    '-a',
+    '+b',
+    '*** Delete File: gone.ps1',
+    '*** End Patch',
+  ].join('\n')
+  assert.deepEqual(getApplyPatchFiles(patch), ['new.ps1', 'moved.ps1', 'plain.ps1'])
+  assert.deepEqual(getCandidateFiles('apply_patch', { input: patch }), ['new.ps1', 'moved.ps1', 'plain.ps1'])
+  assert.deepEqual(getApplyPatchFiles(''), [])
+  assert.deepEqual(getApplyPatchFiles(undefined), [])
+  assert.deepEqual(getCandidateFiles('write', { file_path: 'x.ps1' }), ['x.ps1'])
+})
+
+test('normalizeConfig 缺省：apply_patch 也在默认工具里', () => {
+  assert.ok(normalizeConfig({}).toolNames.has('apply_patch'))
+})
+
+test('P1 apply_patch（相对路径）→ 按会话工作目录解析并补 BOM，提示写进结果', async () => {
+  const dir = staging('p1')
+  const file = join(dir, 'a.ps1')
+  writeFileSync(file, '# 中文\n', 'utf8')
+  const { handler } = makeHandler()
+  const patch = '*** Begin Patch\n*** Update File: a.ps1\n@@\n-# 中文\n+# 中文\n*** End Patch'
+  const decision = await handler(
+    { name: 'apply_patch', arguments: { input: patch }, agent: { session: { header: { cwd: dir } } } },
+    OK_RESULT,
+    async () => ({ kind: 'accept' }),
+  )
+  assert.equal(decision.kind, 'accept')
+  assert.ok(isBom(file), 'apply_patch 的目标 .ps1 应已补 BOM')
+  assert.ok(decision.content.some((block) => typeof block.text === 'string' && block.text.includes('[ps1-bom]') && block.text.includes('a.ps1')))
+})
+
+test('P2 apply_patch 一次改多个文件：只处理 .ps1，非匹配扩展名不动，next 只调一次', async () => {
+  const dir = staging('p2')
+  const ps1 = join(dir, 'b.ps1')
+  const txt = join(dir, 'c.txt')
+  writeFileSync(ps1, '# 中文\n', 'utf8')
+  writeFileSync(txt, '中文\n', 'utf8')
+  const { handler } = makeHandler()
+  const patch = [
+    '*** Begin Patch',
+    '*** Update File: b.ps1',
+    '@@',
+    '-# 中文',
+    '+# 中文',
+    '*** Update File: c.txt',
+    '@@',
+    '-中文',
+    '+中文',
+    '*** End Patch',
+  ].join('\n')
+  let nextCalls = 0
+  const decision = await handler(
+    { name: 'apply_patch', arguments: { input: patch }, agent: { session: { header: { cwd: dir } } } },
+    OK_RESULT,
+    async () => {
+      nextCalls++
+      return { kind: 'accept' }
+    },
+  )
+  assert.equal(nextCalls, 1)
+  assert.ok(isBom(ps1))
+  assert.equal(isBom(txt), false)
+  assert.match(decision.content.at(-1).text, /b\.ps1/)
+})
+
+test('P3 tools 配置不含 apply_patch → 不改', async () => {
+  const dir = staging('p3')
+  const file = join(dir, 'd.ps1')
+  writeFileSync(file, '# 中文\n', 'utf8')
+  const { handler } = makeHandler({ tools: ['write', 'edit'] })
+  const upstream = { kind: 'accept' }
+  const decision = await handler(
+    {
+      name: 'apply_patch',
+      arguments: { input: '*** Begin Patch\n*** Update File: d.ps1\n@@\n-x\n+y\n*** End Patch' },
+      agent: { session: { header: { cwd: dir } } },
+    },
+    OK_RESULT,
+    async () => upstream,
+  )
+  assert.equal(decision, upstream)
+  assert.equal(isBom(file), false)
 })

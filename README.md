@@ -15,7 +15,7 @@ UTF-8 时会按系统代码页（中文 Windows = GBK）解码，后果分两种
 PowerShell 5.1 随即把它当**终止错误**抛出，脚本断在这一行（2026-11-28 实测：`& git ... 2>&1`
 与 `& git ... 2>$null` 都直接 exit 1，后续语句一行都不执行）。
 
-本插件监听 `tools/post-execute`，在 `write` / `edit` 成功落盘 `.ps1` / `.psm1` 之后做两件事：
+本插件监听 `tools/post-execute`，在 `write` / `edit` / `apply_patch` 成功落盘 `.ps1` / `.psm1` 之后做两件事（`apply_patch` 0.3.0 起支持：从补丁头解析目标路径，相对路径按会话工作目录解析，多文件逐个处理）：
 
 1. **补 BOM**：前置三个字节 `EF BB BF`（已有则跳过）；
 2. **降级 native 调用**（0.2.0 新增，`guardNativeErrors` 可关）：把上面那种裸 `&` 调用就地
@@ -29,7 +29,7 @@ PowerShell 5.1 随即把它当**终止错误**抛出，脚本断在这一行（2
 ## 它如何工作
 
 ```
-模型调用 write / edit
+模型调用 write / edit / apply_patch
         │
         ▼
 工具执行、文件落盘（UTF-8 无 BOM）
@@ -115,7 +115,7 @@ dsh plugin --profile <活动 profile> add .
       config:
         enabled: true
         extensions: ['.ps1', '.psm1']
-        tools: [write, edit]
+        tools: [write, edit, apply_patch]
         exclude: ['(^|[\\\\/])node_modules([\\\\/]|$)', '(^|[\\\\/])\\.git([\\\\/]|$)']
         guardNativeErrors: true
 ```
@@ -124,7 +124,7 @@ dsh plugin --profile <活动 profile> add .
 |---|---|---|
 | `enabled` | `true` | 总开关；`false` 时完全不参与 |
 | `extensions` | `['.ps1', '.psm1']` | 处理的扩展名（小写比对）；要覆盖 `.psd1` 之类就加进来 |
-| `tools` | `['write', 'edit']` | 触发处理的工具名 |
+| `tools` | `['write', 'edit', 'apply_patch']` | 触发处理的工具名 |
 | `exclude` | `node_modules`、`.git` | 排除路径的正则，不区分大小写 |
 | `guardNativeErrors` | `true` | 是否自动降级 native 调用；`false` 时一个字节都不改脚本内容（只补 BOM） |
 
@@ -133,7 +133,7 @@ dsh plugin --profile <活动 profile> add .
 - **不改编码**：只加三个字节。检测到非合法 UTF-8（例如 GBK 文件）就跳过，绝不转码。
 - **纯 ASCII 的 `.ps1` 也会加 BOM**：按扩展名判定，不看内容。若某个仓库明文要求无 BOM，
   把该目录加进 `exclude`，或把 `extensions` 收窄。
-- **只覆盖 `write` / `edit`**：经 `pwsh` 等 shell 直接写的文件不经过本插件，那条通道要自己写 BOM。
+- **只覆盖 `write` / `edit` / `apply_patch`**：经 `pwsh` 等 shell 直接写的文件不经过本插件，那条通道要自己写 BOM。`apply_patch` 只按补丁头（`*** Add File:` / `*** Update File:` / `*** Move to:`）取目标路径；删除的文件不处理。
 - **降级不改调用语义**：只改 `$ErrorActionPreference` 的生效范围——命令、参数、重定向、
   输出对象类型、`$LASTEXITCODE` 的读取点全部原样。**判据不满足即不改**：注释行、行内任何
   位置出现 `#`、已包过 `try/finally`、以 `|` 或 `,` 续行、花括号不配平（跨行块）、`&` 之前
@@ -151,7 +151,7 @@ dsh plugin --profile <活动 profile> add .
 
 - 运行时只依赖 Node 内置模块（`node:fs`、`node:path`），零第三方运行时依赖。
 - `@deepseek-ai/cordis` 作为 peer 依赖，只提供插件类型。
-- DSH 版本：`package.json` 的 `engines.dsh` 声明为 `^0.3.0-rc.4`（下界为 2026-12-21 实测的运行版本）；只有满足该范围的 DSH 版本才会加载本插件，要放宽范围须先在目标版本实测。
+- DSH 版本：`package.json` 的 `engines.dsh` 声明为 `>=0.3.0-rc.4 <0.5.0`（下界为 2026-12-21 实测的运行版本；2026-12-28 对照 DSH `0.4.0-rc.1` 的运行契约复核后把上界放宽到不含 0.5.0 为止，覆盖 0.4.x）；只有满足该范围的 DSH 版本才会加载本插件，要再放宽范围须先在目标版本实测。
 
 ## License
 

@@ -1,5 +1,5 @@
 /**
- * dsh-ps1-bom — write/edit 落盘后为 .ps1/.psm1 自动补 UTF-8 BOM。
+ * dsh-ps1-bom — write/edit/apply_patch 落盘后为 .ps1/.psm1 自动补 UTF-8 BOM。
  *
  * 背景（2026-11-16 实测）：DSH 的 write/edit 工具统一写 UTF-8 无 BOM；Windows
  * PowerShell 5.1（本机 5.1.26100.9818 实测）读无 BOM 的 UTF-8 时按系统代码页
@@ -31,11 +31,11 @@
  *   - node_modules / .git → 默认排除（不去改依赖与仓库内部文件）
  *   - 纯 ASCII 的 .ps1     → 也会加 BOM：按扩展名判、不看内容。仓库若明文要求无 BOM，
  *                           把该目录加进 config.exclude，或把 config.extensions 收窄。
- *   - 只处理 write/edit 工具；经 pwsh 等 shell 写的文件不在本插件范围（那条通道应自行写 BOM）
+ *   - 只处理 write/edit/apply_patch 工具；经 pwsh 等 shell 写的文件不在本插件范围（那条通道应自行写 BOM）
  */
 
 import { readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
-import { extname } from 'node:path'
+import { extname, isAbsolute, resolve as resolvePath } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-tools'
 import z from '@deepseek-ai/schemastery'
@@ -44,14 +44,14 @@ export const name = 'ps1-bom'
 
 const BOM = Buffer.from([0xef, 0xbb, 0xbf])
 export const DEFAULT_EXTS = ['.ps1', '.psm1']
-export const DEFAULT_TOOLS = ['write', 'edit']
+export const DEFAULT_TOOLS = ['write', 'edit', 'apply_patch']
 export const DEFAULT_EXCLUDE = ['(^|[\\\\/])node_modules([\\\\/]|$)', '(^|[\\\\/])\\.git([\\\\/]|$)']
 
 /** 配置 schema（宿主会按它校验并填入默认值）。 */
 export const Config = z.object({
   enabled: z.boolean().default(true).description('总开关；false 时不做任何处理。'),
   extensions: z.array(z.string()).default(DEFAULT_EXTS).description('要处理的扩展名（小写比对）。'),
-  tools: z.array(z.string()).default(DEFAULT_TOOLS).description('触发处理的工具名。'),
+  tools: z.array(z.string()).default(DEFAULT_TOOLS).description('触发处理的工具名（默认 write、edit、apply_patch）。'),
   exclude: z.array(z.string()).default(DEFAULT_EXCLUDE).description('排除路径的正则（不区分大小写）。'),
   guardNativeErrors: z
     .boolean()
@@ -107,6 +107,46 @@ export function getFileArg(args: unknown): string | null {
     if (typeof value === 'string' && value.length > 0) return value
   }
   return null
+}
+
+/**
+ * 从 apply_patch 的补丁文本里取要处理的文件路径：`*** Add File:`、`*** Update File:`
+ * 与移动目标 `*** Move to:`。删除（`*** Delete File:`）后文件不存在；带 `*** Move to:`
+ * 的 Update 旧路径成功后会消失——两者都不算处理对象（旧路径只读失败会自然跳过）。
+ */
+export function getApplyPatchFiles(input: unknown): string[] {
+  if (typeof input !== 'string' || input.length === 0) return []
+  const lines = input.split(/\r?\n/)
+  const files: string[] = []
+  const seen = new Set<string>()
+  const push = (raw: string): void => {
+    const path = raw.trim()
+    if (path === '' || seen.has(path)) return
+    seen.add(path)
+    files.push(path)
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (line.startsWith('*** Add File: ')) {
+      push(line.slice('*** Add File: '.length))
+    } else if (line.startsWith('*** Update File: ')) {
+      const next = i + 1 < lines.length ? lines[i + 1] : ''
+      if (!next.startsWith('*** Move to: ')) push(line.slice('*** Update File: '.length))
+    } else if (line.startsWith('*** Move to: ')) {
+      push(line.slice('*** Move to: '.length))
+    }
+  }
+  return files
+}
+
+/** 按工具名从入参里取要处理的文件：apply_patch 解析补丁文本，其余取 write/edit 的路径字段。 */
+export function getCandidateFiles(toolName: string, args: unknown): string[] {
+  if (toolName === 'apply_patch') {
+    if (!args || typeof args !== 'object') return []
+    return getApplyPatchFiles((args as Record<string, unknown>).input)
+  }
+  const file = getFileArg(args)
+  return file === null ? [] : [file]
 }
 
 /**
@@ -452,17 +492,24 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
 
   ctx.on('tools/post-execute', async (exec, result, next) => {
     // 1) 纯判定阶段：不调用 next，任何异常都降级为"不处理"
-    let file: string | null = null
+    let files: string[] = []
     try {
       const toolName = typeof exec?.name === 'string' ? exec.name : ''
       if (settings.toolNames.has(toolName)) {
-        const candidate = getFileArg(exec?.arguments)
-        if (candidate && settings.extensions.has(extname(candidate).toLowerCase())) {
-          if (!settings.exclude.some((re) => re.test(candidate))) file = candidate
+        const execWithCwd = exec as unknown as {
+          agent?: { session?: { header?: { cwd?: string } } }
+        }
+        const cwdRaw = execWithCwd.agent?.session?.header?.cwd
+        const cwd = typeof cwdRaw === 'string' && cwdRaw.length > 0 ? cwdRaw : undefined
+        for (const candidate of getCandidateFiles(toolName, exec?.arguments)) {
+          if (!settings.extensions.has(extname(candidate).toLowerCase())) continue
+          const file = isAbsolute(candidate) ? candidate : resolvePath(cwd ?? process.cwd(), candidate)
+          if (settings.exclude.some((re) => re.test(file))) continue
+          if (!files.includes(file)) files.push(file)
         }
       }
     } catch {
-      file = null
+      files = []
     }
 
     // 2) 先处理文件，再让下游跑（2026-12-02 修）：
@@ -470,9 +517,12 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
     //    下游看到的永远是没有 BOM 的中间态。2026-12-02 实测：skill-audit 的首次审核与重审都报
     //    「缺少 UTF-8 BOM」，而 BOM 是在它返回之后才被补上的。处理必须在 next() 之前完成，
     //    这样无论两个插件谁排在前面，下游拿到的都是最终内容。
-    let bomOutcome: BomOutcome = 'skip'
-    let guard: GuardResult = { status: 'skip', lines: [], linesAfter: [] }
-    if (file) {
+    //    apply_patch 可一次改多个文件，逐件处理（相对路径按 Agent 会话的工作目录解析，
+    //    与应用补丁的基准一致）。
+    const outcomes: Array<{ file: string; bomOutcome: BomOutcome; guard: GuardResult }> = []
+    for (const file of files) {
+      let bomOutcome: BomOutcome = 'skip'
+      let guard: GuardResult = { status: 'skip', lines: [], linesAfter: [] }
       try {
         bomOutcome = ensureBom(file)
       } catch {
@@ -483,38 +533,41 @@ export function apply(ctx: Context, config: Ps1BomConfig = {}): void {
       } catch {
         guard = { status: 'skip', lines: [], linesAfter: [] }
       }
+      outcomes.push({ file, bomOutcome, guard })
     }
 
     // 3) 下游只调用一次；它的错误照常向上传播（next 不能在 catch 里二次调用）
     const downstream = await next()
 
-    if (!file) return downstream
+    if (outcomes.length === 0) return downstream
 
     const notes: string[] = []
-    if (bomOutcome === 'added') {
-      log(`[ps1-bom] 已补 UTF-8 BOM: ${file}`)
-      notes.push(
-        '\n[ps1-bom] ' +
-          file +
-          ' 已自动补上 UTF-8 BOM（Windows PowerShell 5.1 解析中文脚本需要它）。' +
-          '如果紧接着的 edit 报“文件自读取后已被修改”，先 read 一次再改。',
-      )
-    }
-    if (guard.status === 'fixed') {
-      const list = (guard.linesAfter.length ? guard.linesAfter : guard.lines).join('、')
-      log(`[ps1-bom] 已降级 ${guard.lines.length} 处 native 调用: ${file} 第 ${list} 行`)
-      notes.push(
-        '\n[ps1-bom] ' +
-          file +
-          ' 第 ' +
-          list +
-          ' 行（共 ' +
-          String(guard.lines.length) +
-          ' 处，行号按改写后的文件计）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>` 重定向调外部命令：' +
-          'PowerShell 5.1 会把 stderr 当终止错误抛出、脚本中途退出。' +
-          '已就地包上 try/finally 局部降级（命令、参数、重定向与 $LASTEXITCODE 读取点均未改动）。' +
-          '不需要就设 config.guardNativeErrors=false。',
-      )
+    for (const { file, bomOutcome, guard } of outcomes) {
+      if (bomOutcome === 'added') {
+        log(`[ps1-bom] 已补 UTF-8 BOM: ${file}`)
+        notes.push(
+          '\n[ps1-bom] ' +
+            file +
+            ' 已自动补上 UTF-8 BOM（Windows PowerShell 5.1 解析中文脚本需要它）。' +
+            '如果紧接着的 edit 报“文件自读取后已被修改”，先 read 一次再改。',
+        )
+      }
+      if (guard.status === 'fixed') {
+        const list = (guard.linesAfter.length ? guard.linesAfter : guard.lines).join('、')
+        log(`[ps1-bom] 已降级 ${guard.lines.length} 处 native 调用: ${file} 第 ${list} 行`)
+        notes.push(
+          '\n[ps1-bom] ' +
+            file +
+            ' 第 ' +
+            list +
+            ' 行（共 ' +
+            String(guard.lines.length) +
+            ' 处，行号按改写后的文件计）在 `$ErrorActionPreference=\'Stop\'` 下用 `2>` 重定向调外部命令：' +
+            'PowerShell 5.1 会把 stderr 当终止错误抛出、脚本中途退出。' +
+            '已就地包上 try/finally 局部降级（命令、参数、重定向与 $LASTEXITCODE 读取点均未改动）。' +
+            '不需要就设 config.guardNativeErrors=false。',
+        )
+      }
     }
     if (notes.length === 0) return downstream
 

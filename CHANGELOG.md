@@ -1,5 +1,15 @@
 # CHANGELOG
 
+## [0.3.0] — 2026-12-28
+
+**支持 `apply_patch` 补丁落盘后的补 BOM / 降级；放宽 DSH 兼容上界（minor）。**
+
+- 新增：`tools/post-execute` 在 `apply_patch` 成功后也处理受影响的 `.ps1`/`.psm1` 文件。`apply_patch` 一次可改多个文件，插件从补丁头解析目标路径：`*** Add File:`、`*** Update File:`、`*** Move to:`；`*** Delete File:` 与带 `*** Move to:` 的 Update 旧路径跳过。相对路径按 `exec.agent.session.header.cwd` 解析（拿不到时回落进程 cwd），与补丁的执行基准一致；多个文件逐个补 BOM / 降级，提示逐条追加到结果。
+- `DEFAULT_TOOLS` 改为 `['write', 'edit', 'apply_patch']`；`config.tools` 显式只列 `write`/`edit` 时 `apply_patch` 不受处理。
+- 兼容声明：`engines.dsh` 由 `^0.3.0-rc.4` 放宽为 `>=0.3.0-rc.4 <0.5.0`，覆盖 0.4.x。依据（2026-12-28，DSH 0.4.0-rc.1）：`tools/post-execute` 仍是 `(exec, result, next)` waterfall，`PostToolDecision` 的 `accept` / `content` 结构未变；0.4.0 的破坏性变更未命中本插件。
+- 测试：`test/contract.test.mjs` 新增补丁解析与 `apply_patch` 链路用例（相对路径、多文件、`tools` 配置排除）。
+- 版本号 0.2.2 → 0.3.0（新增对 `apply_patch` 的支持 = 功能演进，取 minor；含 patch 级兼容声明修正）。
+
 ## [0.2.2] — 2026-12-21
 
 补 DSH 版本兼容范围声明，并补插件目录的中英文显示元数据。
